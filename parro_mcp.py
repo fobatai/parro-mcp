@@ -1464,6 +1464,7 @@ def _allowed_users():
 
     The proxy only checks its allow-list at login; tokens it issued earlier -
     say, under a shared password - stay valid. This refuses those callers.
+    Fails closed: an empty list lets nobody in. Use "*" to switch the check off.
     """
     raw = os.environ.get("PARRO_ALLOWED_USERS") or os.environ.get("GOOGLE_ALLOWED_USERS") or ""
     return {u.strip().lower() for u in raw.split(",") if u.strip()}
@@ -1473,7 +1474,12 @@ def _make_handler():
     from http.server import BaseHTTPRequestHandler
 
     class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+        # One request per connection, always. Several replies below go out
+        # without reading the request body; on a kept-alive connection the
+        # leftover bytes would be parsed as the *next* request - one whose
+        # X-Parro-User the proxy never got to strip. Closing after every reply
+        # makes that impossible, whatever path a response takes.
+        protocol_version = "HTTP/1.0"
         server_version = "parro-mcp"
         sys_version = ""
 
@@ -1481,9 +1487,11 @@ def _make_handler():
             pass
 
         def _reply(self, status, payload=None, extra=None):
+            self.close_connection = True
             body = b"" if payload is None else json.dumps(
                 payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
+            self.send_header("Connection", "close")
             if payload is not None:
                 self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1495,6 +1503,32 @@ def _make_handler():
 
         def _path(self):
             return self.path.split("?", 1)[0]
+
+        def _read_body(self):
+            """The request body, or None when it is malformed or over MAX_BODY."""
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                out = b""
+                while True:
+                    line = self.rfile.readline(64)
+                    try:
+                        size = int(line.split(b";", 1)[0].strip(), 16)
+                    except ValueError:
+                        return None
+                    if size == 0:
+                        while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):
+                            pass
+                        return out
+                    if len(out) + size > MAX_BODY:
+                        return None
+                    out += self.rfile.read(size)
+                    self.rfile.readline(8)
+            try:
+                length = int(self.headers.get("Content-Length") or -1)
+            except ValueError:
+                return None
+            if length < 0 or length > MAX_BODY:
+                return None
+            return self.rfile.read(length)
 
         def do_GET(self):
             if self._path() == "/healthz":
@@ -1514,17 +1548,14 @@ def _make_handler():
                 # Fail closed: without a name we cannot know whose Parro this is.
                 return self._reply(401, {"error": "no authenticated user"})
             allowed = _allowed_users()
-            if allowed and user not in allowed:
+            if "*" not in allowed and user not in allowed:
                 log("refused {!r}: not on the allow-list".format(user))
                 return self._reply(403, {"error": "not allowed"})
+            body = self._read_body()
+            if body is None:
+                return self._reply(413, {"error": "body missing or too large"})
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = -1
-            if length < 0 or length > MAX_BODY:
-                return self._reply(413, {"error": "body too large"})
-            try:
-                msg = json.loads(self.rfile.read(length).decode("utf-8-sig"))
+                msg = json.loads(body.decode("utf-8-sig"))
             except (ValueError, UnicodeDecodeError) as ex:
                 return self._reply(400, {"jsonrpc": "2.0", "id": None, "error": {
                     "code": -32700, "message": "parse error: {}".format(ex)}})
