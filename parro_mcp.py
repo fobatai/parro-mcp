@@ -158,6 +158,8 @@ def _load_tokens():
 
 def _save_tokens(tok):
     s = _cur()
+    if s.user:
+        tok["user"] = s.user  # lets keep_alive() find the session after a restart
     s.tokens = tok
     try:
         os.makedirs(os.path.dirname(s.token_file), exist_ok=True)
@@ -479,9 +481,10 @@ def _access_token():
         return _headless_login(user, pwd)["access_token"]
     if not _cur().owner:
         raise ParroError(
-            "not logged in to Parro yet. Run parro_login_url, log in with your own "
-            "ParnasSys account in the browser, then hand the address you land on "
-            "to parro_login_finish. This is needed once; the login renews itself.")
+            "not logged in to Parro (never, or the login lapsed). Run "
+            "parro_login_url, log in with your own ParnasSys account in the browser, "
+            "then hand the address you land on to parro_login_finish. The server "
+            "keeps the login alive from then on.")
     raise ParroError(
         "not authenticated. Either set PARRO_USERNAME/PARRO_PASSWORD for automatic "
         "login, or run parro_login_url and then parro_login_finish with the code "
@@ -1165,27 +1168,97 @@ def _attachment_result(text, meta, filename, content_type, size, url, args):
     return out
 
 
-def t_calendar(args):
-    limit = int(args.get("limit", 20))
-    dtype = args.get("dtype") or "event.RCalendarItemEventPrimer"
-    groups = {}
-    if not args.get("group_id"):
-        payload, _cr = api_get("/group", {"dtype": "identity.RHomeGroup"}, limit=50)
-        groups = {_self_id(g): g.get("name") for g in _items(payload)}
-        gids = list(groups)
-    else:
-        gids = [args["group_id"]]
+def _parse_day(value, default):
+    if not value:
+        return default
+    try:
+        return time.strftime("%Y-%m-%d", time.strptime(str(value)[:10], "%Y-%m-%d"))
+    except ValueError:
+        raise ParroError("dates must look like 2026-12-01, got {!r}".format(value))
 
-    collected = []
-    for gid in gids:
-        payload, _cr = api_get("/event", {"dtype": dtype, "group": gid}, limit=limit)
-        for ev in _items(payload):
-            collected.append((ev, groups.get(gid)))
+
+def _calendar_entry(ev):
+    """One calendar item, flattened to what a calendar needs."""
+    item = ev.get("calendarItem") or {}
+    start, end = item.get("startDate") or ev.get("sortDate"), item.get("endDate")
+    days = sorted(d[:10] for d in item.get("dayDates") or [] if d)
+    midnight = all((v or "")[11:19] in ("", "00:00:00") for v in (start, end))
+    return {
+        "calendar_item_ids": [item.get("id") or _self_id(ev) or ev.get("id")],
+        "title": (item.get("title") or "").strip(),
+        "kind": item.get("type"),
+        "start": start,
+        "end": end,
+        "all_day": midnight,
+        "days": days,
+        "multi_day_not_contiguous": len(days) > 1 and len(days) != (
+            (time.mktime(time.strptime(days[-1], "%Y-%m-%d"))
+             - time.mktime(time.strptime(days[0], "%Y-%m-%d"))) // 86400 + 1),
+        "cancelled": bool(ev.get("cancelled") or item.get("status") == "CANCELLED"),
+        "status": item.get("status"),
+        "rsvp_required": item.get("rsvpRequired"),
+        "children": sorted({" ".join(filter(None, [
+            (c.get("child") or {}).get("firstname"),
+            (c.get("child") or {}).get("surname")]))
+            for c in ev.get("children") or []} - {""}),
+        "groups": sorted({g.get("name") for g in ev.get("groups") or [] if g.get("name")}),
+        "last_modified": max(filter(None, [ev.get("lastModifiedAt"),
+                                           item.get("lastModifiedAt")]), default=None),
+    }
+
+
+def t_calendar(args):
+    """Calendar items between two dates, one entry per item, soonest first.
+
+    The event feed is per group and comes newest-first, so it is paged until it
+    drops below `from`; the same item posted to several classes is merged.
+    """
+    dtype = args.get("dtype") or "event.RCalendarItemEventPrimer"
+    today = time.strftime("%Y-%m-%d")
+    since = _parse_day(args.get("from"), today)
+    until = _parse_day(args.get("to"), "9999-12-31")
+    limit = int(args.get("limit", 100))
+    page = 50
+
+    raw_items, merged = [], {}
+    for gid in _group_ids(args):
+        for n in range(20):
+            payload, _cr = api_get("/event", {"dtype": dtype, "group": gid},
+                                   limit=page, offset=n * page)
+            evs = _items(payload)
+            for ev in evs:
+                entry = _calendar_entry(ev)
+                last = (entry["end"] or entry["start"] or "")[:10]
+                first = (entry["start"] or "")[:10]
+                if last < since or first > until:
+                    continue
+                raw_items.append(ev)
+                # A multi-day item arrives as one event per day, each with its
+                # own calendar item id, and the same item shows up once per
+                # class. Same title and span = same item.
+                key = (entry["title"].lower(), entry["start"], entry["end"])
+                have = merged.get(key)
+                if have is None:
+                    merged[key] = entry
+                    continue
+                for f in ("groups", "children", "calendar_item_ids"):
+                    have[f] = sorted(set(have[f]) | set(entry[f]))
+                have["cancelled"] = have["cancelled"] and entry["cancelled"]
+                have["last_modified"] = max(filter(None, [
+                    have["last_modified"], entry["last_modified"]]), default=None)
+            oldest = min(((e.get("sortDate") or "")[:10] for e in evs), default="")
+            if len(evs) < page or (oldest and oldest < since):
+                break
     if args.get("raw"):
-        return _text([e for e, _ in collected])
-    collected.sort(key=lambda t: t[0].get("sortDate") or "")
-    return _text({"count": len(collected), "items": [
-        dict(slim(ev), group=name) for ev, name in collected[:limit]]})
+        return _text(raw_items)
+    for e in merged.values():
+        # Stable as long as the item exists: the lowest id of its instances.
+        # Put it in the copy (e.g. the event description) to find it again.
+        e["sync_id"] = "parro-{}".format(min(e["calendar_item_ids"]))
+    items = sorted(merged.values(), key=lambda e: (e["start"] or "", e["title"] or ""))
+    return _text({"from": since, "to": None if until.startswith("9999") else until,
+                  "count": len(items[:limit]), "total": len(items),
+                  "items": items[:limit]})
 
 
 def t_chatrooms(args):
@@ -1352,11 +1425,18 @@ TOOLS = [
                        "description": "Describe photos instead of returning image data."},
      }, raw=False)},
     {"name": "parro_calendar",
-     "description": "Calendar items (events, parent-teacher evenings, activities) from "
-                    "the event feed, soonest first.",
+     "description": "School calendar items (holidays, study days, parent-teacher "
+                    "evenings, trips, activities) between two dates, soonest first. "
+                    "Each item appears once, even when posted to several classes or "
+                    "spanning several days, with a stable sync_id - put that in the "
+                    "copy (e.g. the event description) to recognise items already "
+                    "copied into another calendar. all_day is true when no clock time "
+                    "is set; an all-day item ends on the day named in `end`, inclusive.",
      "inputSchema": _schema({
-         "group_id": {"type": "integer"},
-         "limit": {"type": "integer", "default": 20},
+         "from": {"type": "string", "description": "First day, YYYY-MM-DD. Default today."},
+         "to": {"type": "string", "description": "Last day, YYYY-MM-DD. Default: no limit."},
+         "group_id": {"type": "integer", "description": "Only this group (see parro_groups)."},
+         "limit": {"type": "integer", "default": 100},
          "dtype": {"type": "string",
                    "description": "Override the event dtype, default event.RCalendarItemEventPrimer."}})},
     {"name": "parro_chatrooms",
@@ -1584,6 +1664,63 @@ def _make_handler():
     return Handler
 
 
+KEEPALIVE_SECONDS = int(os.environ.get("PARRO_KEEPALIVE_MINUTES", "45")) * 60
+
+
+def _refresh_due(tok):
+    """True when the access token is (nearly) spent but the refresh token is not."""
+    if not tok.get("refresh_token"):
+        return False
+    return tok.get("expires_at", 0) < time.time() + KEEPALIVE_SECONDS + 300
+
+
+def keep_alive():
+    """Refresh every stored Parro login before its refresh token can lapse.
+
+    The IdP's refresh tokens live 8 hours, offline_access or not. A login that
+    is only used by a daily scheduled task would therefore be dead every
+    morning. Refreshing well inside that window, from here, keeps it going
+    without anyone's password on this server. Runs in its own thread in
+    HTTP mode.
+    """
+    while True:
+        time.sleep(KEEPALIVE_SECONDS)
+        users = set([OWNER] if OWNER else [])
+        try:
+            names = os.listdir(USERS_DIR)
+        except OSError:
+            names = []
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(USERS_DIR, name), encoding="utf-8") as fh:
+                    user = json.load(fh).get("user")
+            except (OSError, ValueError):
+                continue
+            if user:
+                users.add(user)
+        for user in sorted(users):
+            sess = _session_for(user)
+            token = _current.set(sess)
+            try:
+                with sess.lock:
+                    tok = _load_tokens()
+                    if _refresh_due(tok):
+                        _refresh(tok["refresh_token"])
+            except ParroError as ex:
+                log("keep-alive: refresh failed for {}: {}".format(user, ex))
+                if "expired" in str(ex).lower() or "invalid_grant" in str(ex):
+                    # Dead for good; stop retrying until they log in again.
+                    tok = _load_tokens()
+                    tok.pop("refresh_token", None)
+                    _save_tokens(tok)
+            except Exception:
+                log("keep-alive: " + traceback.format_exc())
+            finally:
+                _current.reset(token)
+
+
 def serve(listen):
     from http.server import ThreadingHTTPServer
     host, _, port = listen.rpartition(":")
@@ -1593,6 +1730,8 @@ def serve(listen):
             "so anything that can reach this port can act as anyone.".format(host, USER_HEADER))
     if not OWNER:
         log("PARRO_OWNER is not set: nobody may use the PARRO_USERNAME/PASSWORD login")
+    if KEEPALIVE_SECONDS > 0:
+        threading.Thread(target=keep_alive, name="keep-alive", daemon=True).start()
     httpd = ThreadingHTTPServer((host, int(port)), _make_handler())
     httpd.daemon_threads = True
     log("serving MCP on http://{}:{}{} (users from {}), talking to {}".format(
