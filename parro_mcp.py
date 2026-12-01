@@ -1628,7 +1628,11 @@ def _make_handler():
                 # Fail closed: without a name we cannot know whose Parro this is.
                 return self._reply(401, {"error": "no authenticated user"})
             allowed = _allowed_users()
-            if "*" not in allowed and user not in allowed:
+            # "password_user" is what the proxy calls anyone who logged in with
+            # its shared password: not a person, so never a Parro session -
+            # not even under "*" - unless listed by name.
+            if user == "password_user" and user not in allowed or \
+                    "*" not in allowed and user not in allowed:
                 log("refused {!r}: not on the allow-list".format(user))
                 return self._reply(403, {"error": "not allowed"})
             body = self._read_body()

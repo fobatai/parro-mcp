@@ -49,7 +49,7 @@ log in to Parro again).
 | `EXTERNAL_URL` | `https://parro.example.com` | Goes into the OAuth metadata; must match the real hostname exactly or the flow breaks. |
 | `NO_AUTO_TLS` | `true` | Traefik already handles TLS. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | from Google Cloud | OAuth client of type *Web application*, redirect URI `https://parro.example.com/.auth/google/callback`, scopes `openid email profile`. |
-| `GOOGLE_ALLOWED_USERS` | `a@gmail.com,b@gmail.com` | Who may connect. Python reads the same list and refuses everyone else, including tokens issued before the list changed. |
+| `GOOGLE_ALLOWED_USERS` | `a@gmail.com,b@gmail.com` | Who may connect. Python reads the same list and refuses everyone else, including tokens issued before the list changed. Leave it empty and set `PARRO_ALLOWED_USERS=*` to let in whoever gets past Google - with the Google app in *Testing* mode, that is its list of test users, managed in Google Cloud Console. |
 | `PARRO_OWNER` | your Google address | The one person allowed to use `PARRO_USERNAME` / `PARRO_PASSWORD_FILE` and `/data/parro-tokens.json`. |
 | `TRUSTED_PROXIES` | Traefik's subnet | So the proxy sees the real client IP and scheme instead of Traefik's. |
 
