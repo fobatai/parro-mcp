@@ -50,6 +50,8 @@ log in to Parro again).
 | `NO_AUTO_TLS` | `true` | Traefik already handles TLS. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | from Google Cloud | OAuth client of type *Web application*, redirect URI `https://parro.example.com/.auth/google/callback`, scopes `openid email profile`. |
 | `GOOGLE_ALLOWED_USERS` | `a@gmail.com,b@gmail.com` | Who may connect. Python reads the same list and refuses everyone else, including tokens issued before the list changed. Leave it empty and set `PARRO_ALLOWED_USERS=*` to let in whoever gets past Google - with the Google app in *Testing* mode, that is its list of test users, managed in Google Cloud Console. |
+| `PARRO_CLIENT_ID` / `PARRO_REDIRECT_URI` | `wfK7SFH8gojFJpREk5bx` / `parro://oauth2` | The app client: 60-day logins. See below. |
+| `PARRO_LOGIN_PAGE_URL` | `https://parro.example.com/parro-login` | Where people enter their Parro login once. Needs its own domain entry (port 8081). |
 | `PARRO_OWNER` | your Google address | The one person allowed to use `PARRO_USERNAME` / `PARRO_PASSWORD_FILE` and `/data/parro-tokens.json`. |
 | `TRUSTED_PROXIES` | Traefik's subnet | So the proxy sees the real client IP and scheme instead of Traefik's. |
 
@@ -69,11 +71,26 @@ the 16 Parro tools appear.
 Two separate logins live here: one into *this server* (above), and one into
 *Parro* (below).
 
-The container ships no Parro credentials. Everyone except the owner calls
-`parro_login_url`, opens the URL, logs in with their own Parro account, and
-hands the redirect URL to `parro_login_finish`. Their tokens land in
-`/data/users/<hash>.json` and refresh themselves. Their password is never seen
-or stored by this server.
+The container ships no Parro credentials. **Which Parro client the server
+poses as decides how long a login lasts**, measured 2026-12-01:
+
+| Client | `PARRO_CLIENT_ID` / `PARRO_REDIRECT_URI` | Refresh token |
+| --- | --- | --- |
+| web (talk.parro.com), the default | `MQygAaSBUcAgPU2WInKt` / `https://talk.parro.com/oauth2` | 8 hours from login, refreshing does not extend it |
+| app | `wfK7SFH8gojFJpREk5bx` / `parro://oauth2` | 60 days, a new one on every refresh |
+
+So run the server as the app client, and set `PARRO_LOGIN_PAGE_URL` (e.g.
+`https://parro.example.com/parro-login`). In Dokploy, add a second domain entry
+for the same host with path `/parro-login` and container port `8081`: that path
+goes straight to Python's login page, past the OAuth proxy.
+
+Everyone except the owner then calls `parro_login_url`, which returns a one-time
+link (15 minutes, two attempts) to that page. They type their Parro e-mail and
+password there once; the server logs in, keeps the tokens in
+`/data/users/<hash>.json` and forgets the password. A background thread renews
+every login daily, so it never lapses. (The app client redirects to
+`parro://`, which a desktop browser cannot show - that is why the
+copy-the-address flow of `parro_login_finish` only works with the web client.)
 
 For unattended login of the owner, set `PARRO_USERNAME` and point
 `PARRO_PASSWORD_FILE` at a file on the `/data` volume holding the password.

@@ -39,6 +39,7 @@ Manual test from a shell:
 import base64
 import contextvars
 import hashlib
+from html import escape as html_escape
 import http.cookiejar
 import json
 import os
@@ -482,9 +483,8 @@ def _access_token():
     if not _cur().owner:
         raise ParroError(
             "not logged in to Parro (never, or the login lapsed). Run "
-            "parro_login_url, log in with your own ParnasSys account in the browser, "
-            "then hand the address you land on to parro_login_finish. The server "
-            "keeps the login alive from then on.")
+            "parro_login_url and follow what it says; this is needed once, the "
+            "server keeps the login alive from then on.")
     raise ParroError(
         "not authenticated. Either set PARRO_USERNAME/PARRO_PASSWORD for automatic "
         "login, or run parro_login_url and then parro_login_finish with the code "
@@ -786,9 +786,7 @@ def t_auth_status(_args):
     })
     if not tok.get("access_token") and not tok.get("refresh_token") \
             and not all(_env_credentials()):
-        out["not_logged_in"] = ("Run parro_login_url, log in to Parro in the browser, "
-                                "then pass the address you land on to "
-                                "parro_login_finish.")
+        out["not_logged_in"] = "Run parro_login_url and follow what it says."
         return _text(out)
     if _lockout_note():
         out["automatic_login_halted"] = _lockout_note()
@@ -852,6 +850,17 @@ def t_logout(_args):
 
 
 def t_login_url(_args):
+    if LOGIN_PAGE_URL and _cur().user:
+        link = _enroll_link(_cur().user)
+        return (
+            "Give the user this link, exactly as written, and nothing else to do:\n\n"
+            "{}\n\n"
+            "It opens a page on this server where they enter their Parro (ParnasSys) "
+            "e-mail address and password once. The server logs in with them, keeps "
+            "only the resulting login (which it renews by itself), and does not store "
+            "the password. The link works once and expires in {} minutes. Afterwards, "
+            "check with parro_auth_status."
+        ).format(link, ENROLL_TTL // 60)
     verifier, challenge = _pkce_pair()
     state = secrets.token_hex(8)
     tok = _load_tokens()
@@ -1672,20 +1681,20 @@ KEEPALIVE_SECONDS = int(os.environ.get("PARRO_KEEPALIVE_MINUTES", "45")) * 60
 
 
 def _refresh_due(tok):
-    """True when the access token is (nearly) spent but the refresh token is not."""
+    """True once a day per login: often enough to renew a 60-day refresh token."""
     if not tok.get("refresh_token"):
         return False
-    return tok.get("expires_at", 0) < time.time() + KEEPALIVE_SECONDS + 300
+    return tok.get("obtained_at", 0) < time.time() - 20 * 3600
 
 
 def keep_alive():
-    """Refresh every stored Parro login before its refresh token can lapse.
+    """Refresh every stored Parro login about once a day, so none lapses.
 
-    The IdP's refresh tokens live 8 hours, offline_access or not. A login that
-    is only used by a daily scheduled task would therefore be dead every
-    morning. Refreshing well inside that window, from here, keeps it going
-    without anyone's password on this server. Runs in its own thread in
-    HTTP mode.
+    With the app client (see the login page below) refresh tokens live 60
+    days and every refresh hands out a new one, so a login used only by the
+    odd scheduled task - or not at all for a while - stays alive indefinitely.
+    (The web client's refresh tokens die 8 hours after login regardless; this
+    cannot help those.) Runs in its own thread in HTTP mode.
     """
     while True:
         time.sleep(KEEPALIVE_SECONDS)
@@ -1725,6 +1734,213 @@ def keep_alive():
                 _current.reset(token)
 
 
+# ------------------------------------------------------------- login page
+# The Parro *app* client (PARRO_CLIENT_ID / PARRO_REDIRECT_URI=parro://oauth2)
+# gets refresh tokens that live 60 days and are renewed on every refresh; the
+# web client's die 8 hours after login, whatever you do. But the app client
+# redirects to parro://, which a desktop browser cannot show, so the browser
+# flow is out. Instead each person types their Parro login once into a page
+# on this server, reached through a one-time link from parro_login_url. The
+# server logs in with it, keeps the tokens and forgets the password.
+#
+# The page is served on its own port, routed by the reverse proxy past the
+# OAuth layer: the one-time link is its only credential.
+LOGIN_PAGE_URL = os.environ.get("PARRO_LOGIN_PAGE_URL", "").rstrip("/")
+ENROLL_TTL = 15 * 60
+ENROLL_TRIES = 2
+_enrollments = {}
+_enroll_lock = threading.Lock()
+
+
+def _enroll_link(user):
+    token = secrets.token_urlsafe(24)
+    with _enroll_lock:
+        now = time.time()
+        for k in [k for k, v in _enrollments.items()
+                  if v["expires"] < now or v["user"] == user]:
+            del _enrollments[k]          # one live link per person
+        _enrollments[token] = {"user": user, "expires": now + ENROLL_TTL, "tries": 0}
+    return "{}/{}".format(LOGIN_PAGE_URL, token)
+
+
+_PAGE = """<!doctype html>
+<html lang="nl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Parro koppelen</title>
+<style>
+ body{{font:16px/1.5 system-ui,sans-serif;margin:0;background:#f4f6f8;color:#1d2733}}
+ main{{max-width:26rem;margin:8vh auto;padding:2rem;background:#fff;border-radius:12px;
+      box-shadow:0 1px 3px rgba(0,0,0,.08)}}
+ h1{{font-size:1.3rem;margin:0 0 .75rem}}
+ label{{display:block;margin:1rem 0 .3rem;font-weight:600}}
+ input{{width:100%;box-sizing:border-box;padding:.6rem;font:inherit;border:1px solid #c8d0d9;border-radius:8px}}
+ button{{margin-top:1.4rem;width:100%;padding:.7rem;font:inherit;font-weight:600;color:#fff;
+        background:#1f6feb;border:0;border-radius:8px;cursor:pointer}}
+ .note{{font-size:.9rem;color:#4b5866}} .err{{background:#fdecec;color:#8a1c1c;padding:.7rem;border-radius:8px}}
+ .ok{{background:#e8f6ec;color:#1d5c2e;padding:.7rem;border-radius:8px}}
+</style></head><body><main>{body}</main></body></html>"""
+
+
+def _page_form(user, error=""):
+    return _PAGE.format(body="""
+<h1>Parro koppelen aan Claude</h1>
+<p class="note">Voor <b>{user}</b>. Log in met je eigen Parro-account (het e-mailadres en
+wachtwoord van ParnasSys). Je wachtwoord wordt alleen gebruikt om nu in te loggen en
+niet bewaard.</p>
+{error}
+<form method="post" autocomplete="on">
+ <label for="u">E-mailadres</label>
+ <input id="u" name="username" type="email" autocomplete="username" required autofocus>
+ <label for="p">Wachtwoord</label>
+ <input id="p" name="password" type="password" autocomplete="current-password" required>
+ <button type="submit">Inloggen</button>
+</form>
+<p class="note">Let op: na een paar verkeerde wachtwoorden blokkeert ParnasSys je account
+tijdelijk. Twijfel je, log dan eerst in op talk.parro.com.</p>""".format(
+        user=html_escape(user),
+        error='<p class="err">{}</p>'.format(html_escape(error)) if error else ""))
+
+
+def _page_message(title, text, ok=False):
+    return _PAGE.format(body='<h1>{}</h1><p class="{}">{}</p>'.format(
+        html_escape(title), "ok" if ok else "err", html_escape(text)))
+
+
+def _enroll_submit(token, username, password):
+    """Returns (status, html). Spends at most ENROLL_TRIES logins per link."""
+    with _enroll_lock:
+        entry = _enrollments.get(token)
+        if not entry or entry["expires"] < time.time():
+            _enrollments.pop(token, None)
+            return 410, _page_message("Link verlopen",
+                                      "Deze link is verlopen of al gebruikt. Vraag Claude om "
+                                      "een nieuwe (\"log me in bij Parro\").")
+        if entry["tries"] >= ENROLL_TRIES:
+            _enrollments.pop(token, None)
+            return 429, _page_message("Te veel pogingen",
+                                      "Met deze link is het al {} keer geprobeerd. Controleer "
+                                      "je wachtwoord op talk.parro.com en vraag Claude daarna "
+                                      "om een nieuwe link.".format(ENROLL_TRIES))
+        entry["tries"] += 1
+        user, left = entry["user"], ENROLL_TRIES - entry["tries"]
+    sess = _session_for(user)
+    ctx = _current.set(sess)
+    try:
+        with sess.lock:
+            _clear_lockout()
+            try:
+                _form_login(username, password)
+            except LoginLocked:
+                if left <= 0:
+                    with _enroll_lock:
+                        _enrollments.pop(token, None)
+                return 200, _page_form(user, (
+                    "Parro meldt dat het e-mailadres of wachtwoord niet klopt. "
+                    "Nog {} poging met deze link.".format(left)) if left else (
+                    "Parro meldt dat het e-mailadres of wachtwoord niet klopt. Deze link "
+                    "is nu op; controleer je wachtwoord op talk.parro.com en vraag Claude "
+                    "om een nieuwe."))
+            except ParroError as ex:
+                log("login page: login failed for {}: {}".format(user, str(ex)[:200]))
+                return 502, _page_message("Inloggen mislukt",
+                                          "Parro gaf een onverwacht antwoord. Probeer het later "
+                                          "opnieuw met een nieuwe link van Claude.")
+            with _enroll_lock:
+                _enrollments.pop(token, None)
+            try:
+                acct = _account()
+                ident = acct.get("identity") or {}
+                who = " ".join(filter(None, [ident.get("firstname"), ident.get("surname")]))
+                school = (acct.get("organisation") or {}).get("name") or ""
+            except ParroError:
+                who, school = "", ""
+            return 200, _page_message("Gelukt", "Parro is gekoppeld{}{}. Je kunt dit venster "
+                                      "sluiten en teruggaan naar Claude.".format(
+                                          " als " + who if who else "",
+                                          " (" + school + ")" if school else ""), ok=True)
+    finally:
+        _current.reset(ctx)
+
+
+def _make_login_handler():
+    from http.server import BaseHTTPRequestHandler
+    prefix = urllib.parse.urlparse(LOGIN_PAGE_URL).path.rstrip("/") + "/"
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+        server_version = "parro-mcp"
+        sys_version = ""
+
+        def log_message(self, fmt, *args):
+            pass  # the path carries the one-time token
+
+        def _send(self, status, page):
+            body = page.encode("utf-8")
+            self.close_connection = True
+            self.send_response(status)
+            for k, v in (("Content-Type", "text/html; charset=utf-8"),
+                         ("Content-Length", str(len(body))),
+                         ("Cache-Control", "no-store"),
+                         ("Referrer-Policy", "no-referrer"),
+                         ("X-Content-Type-Options", "nosniff"),
+                         ("Content-Security-Policy",
+                          "default-src 'none'; style-src 'unsafe-inline'; "
+                          "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+                         ("Connection", "close")):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _token(self):
+            path = self.path.split("?", 1)[0]
+            if not path.startswith(prefix):
+                return None
+            token = path[len(prefix):]
+            return token if re.fullmatch(r"[A-Za-z0-9_-]{20,64}", token) else None
+
+        def do_GET(self):
+            token = self._token()
+            with _enroll_lock:
+                entry = _enrollments.get(token) if token else None
+                live = entry and entry["expires"] > time.time()
+            if not live:
+                return self._send(404 if not token else 410, _page_message(
+                    "Link verlopen", "Deze link is verlopen of al gebruikt. Vraag Claude "
+                    "om een nieuwe (\"log me in bij Parro\")."))
+            self._send(200, _page_form(entry["user"]))
+
+        def do_POST(self):
+            token = self._token()
+            if not token:
+                return self._send(404, _page_message("Niet gevonden", "Onbekende link."))
+            try:
+                length = int(self.headers.get("Content-Length") or -1)
+            except ValueError:
+                length = -1
+            if length < 0 or length > 4096:
+                return self._send(413, _page_message("Fout", "Ongeldig verzoek."))
+            form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+            username = (form.get("username") or [""])[0].strip()
+            password = (form.get("password") or [""])[0]
+            if not username or not password:
+                return self._send(400, _page_message("Fout", "Vul e-mailadres en wachtwoord in."))
+            status, page = _enroll_submit(token, username, password)
+            del password
+            self._send(status, page)
+
+    return Handler
+
+
+def serve_login_page(listen):
+    from http.server import ThreadingHTTPServer
+    host, _, port = listen.rpartition(":")
+    httpd = ThreadingHTTPServer((host.strip("[]") or "0.0.0.0", int(port)), _make_login_handler())
+    httpd.daemon_threads = True
+    log("login page on {}:{} for {}".format(host, port, LOGIN_PAGE_URL))
+    httpd.serve_forever()
+
+
 def serve(listen):
     from http.server import ThreadingHTTPServer
     host, _, port = listen.rpartition(":")
@@ -1736,6 +1952,9 @@ def serve(listen):
         log("PARRO_OWNER is not set: nobody may use the PARRO_USERNAME/PASSWORD login")
     if KEEPALIVE_SECONDS > 0:
         threading.Thread(target=keep_alive, name="keep-alive", daemon=True).start()
+    if LOGIN_PAGE_URL:
+        threading.Thread(target=serve_login_page, name="login-page", daemon=True, args=(
+            os.environ.get("PARRO_LOGIN_PAGE_LISTEN", "0.0.0.0:8081"),)).start()
     httpd = ThreadingHTTPServer((host, int(port)), _make_handler())
     httpd.daemon_threads = True
     log("serving MCP on http://{}:{}{} (users from {}), talking to {}".format(
