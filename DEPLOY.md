@@ -1,12 +1,16 @@
 # Running Parro MCP as a remote server
 
-`parro_mcp.py` is a stdio server: it reads JSON-RPC from stdin and writes it to
-stdout. Claude on the web and on the phone cannot speak to that - they need an
-HTTPS endpoint. The `Dockerfile` here wraps the stdio server in
-[mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy), which does two jobs:
+Locally `parro_mcp.py` is a stdio server. Remotely it runs as
+`parro_mcp.py serve`: streamable HTTP on `127.0.0.1:8000`, **one Parro login per
+person**. In front of it sits [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy);
+`start.sh` runs both. The proxy does two jobs:
 
-1. **Transport.** It exposes the MCP server at `/mcp` (streamable HTTP) and
-   `/sse`, spawning `python /app/parro_mcp.py` per session and piping to it.
+1. **Identity.** People log in with Google. The proxy validates each call's
+   token and passes the caller's e-mail address (the JWT subject) to Python in
+   `X-Parro-User`, after deleting any `X-Parro-User` the client sent itself.
+   Python keeps a token file per address under `/data/users/`, so everyone sees
+   only their own children. The header is trusted blindly, which is safe only
+   because Python listens on loopback - keep it there.
 2. **Authorization.** It is an OAuth 2.1 authorization server *and* resource
    server: it publishes `/.well-known/oauth-protected-resource` and
    `/.well-known/oauth-authorization-server`, supports PKCE (S256) and dynamic
@@ -44,13 +48,15 @@ log in to Parro again).
 | --- | --- | --- |
 | `EXTERNAL_URL` | `https://parro.example.com` | Goes into the OAuth metadata; must match the real hostname exactly or the flow breaks. |
 | `NO_AUTO_TLS` | `true` | Traefik already handles TLS. |
-| `PASSWORD_HASH` | bcrypt hash | Login for the human. Use `PASSWORD` for plaintext if you must, but the hash keeps it out of the Dokploy UI. |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | from Google Cloud | OAuth client of type *Web application*, redirect URI `https://parro.example.com/.auth/google/callback`, scopes `openid email profile`. |
+| `GOOGLE_ALLOWED_USERS` | `a@gmail.com,b@gmail.com` | Who may connect. Python reads the same list and refuses everyone else, including tokens issued before the list changed. |
+| `PARRO_OWNER` | your Google address | The one person allowed to use `PARRO_USERNAME` / `PARRO_PASSWORD_FILE` and `/data/parro-tokens.json`. |
 | `TRUSTED_PROXIES` | Traefik's subnet | So the proxy sees the real client IP and scheme instead of Traefik's. |
 
-To log in with GitHub or Google instead of a password, drop `PASSWORD_HASH` and
-set `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` / `GITHUB_ALLOWED_USERS` (or the
-`GOOGLE_*` equivalents). Every command-line flag of mcp-auth-proxy has an
-environment variable: uppercase, dashes to underscores.
+Do **not** set `PASSWORD` / `PASSWORD_HASH`: a shared password gives everyone
+the same identity (`password_user`). To add a colleague, append their address to
+`GOOGLE_ALLOWED_USERS` and redeploy. Every command-line flag of mcp-auth-proxy
+has an environment variable: uppercase, dashes to underscores.
 
 ## Connecting Claude
 
@@ -63,11 +69,13 @@ the 16 Parro tools appear.
 Two separate logins live here: one into *this server* (above), and one into
 *Parro* (below).
 
-The container ships no Parro credentials. Call `parro_login_url`, open the URL,
-log in, and hand the redirect URL to `parro_login_finish`. Tokens land in
-`/data/parro-tokens.json` and refresh themselves.
+The container ships no Parro credentials. Everyone except the owner calls
+`parro_login_url`, opens the URL, logs in with their own Parro account, and
+hands the redirect URL to `parro_login_finish`. Their tokens land in
+`/data/users/<hash>.json` and refresh themselves. Their password is never seen
+or stored by this server.
 
-For unattended login instead, set `PARRO_USERNAME` and point
+For unattended login of the owner, set `PARRO_USERNAME` and point
 `PARRO_PASSWORD_FILE` at a file on the `/data` volume holding the password.
 Note the IdP locks the account after a few failed attempts, so a typo there is
 costly - and Dokploy will hand you one for free if you use `PARRO_PASSWORD`

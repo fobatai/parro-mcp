@@ -37,6 +37,7 @@ Manual test from a shell:
     python parro_mcp.py call parro_announcements '{"limit": 5}'
 """
 import base64
+import contextvars
 import hashlib
 import http.cookiejar
 import json
@@ -44,6 +45,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -81,39 +83,101 @@ class ParroError(Exception):
     pass
 
 
+# ------------------------------------------------------------------ sessions
+# One Session per person. Over stdio (and the `call` CLI) there is exactly one,
+# the local user, and everything behaves as it always did. In HTTP mode
+# (`parro_mcp.py serve`) the auth proxy in front names the caller in a header,
+# and each caller gets a Session of their own: own token file, own role, own
+# login latch. Nobody can reach another person's Parro account.
+#
+# Only the OWNER - the person whose ParnasSys credentials sit in the environment
+# - may use them, along with PARRO_TOKEN_FILE, PARRO_ACCESS_TOKEN and
+# PARRO_ROLE. Everyone else logs in to Parro through the browser flow, and no
+# password of theirs is ever stored. With PARRO_OWNER unset, nobody is owner.
+OWNER = os.environ.get("PARRO_OWNER", "").strip().lower()
+USERS_DIR = os.environ.get(
+    "PARRO_USERS_DIR", os.path.join(os.path.dirname(TOKEN_FILE) or ".", "users"))
+
+
+class Session:
+    def __init__(self, user, token_file, owner):
+        self.user = user
+        self.token_file = token_file
+        self.owner = owner
+        self.tokens = None
+        self.role = None
+        self.account = None
+        # Serialises one person's tool calls. The IdP rotates refresh tokens, so
+        # two concurrent refreshes would leave one of them holding a dead token.
+        self.lock = threading.RLock()
+
+
+_LOCAL = Session(None, TOKEN_FILE, True)
+_current = contextvars.ContextVar("parro_session", default=_LOCAL)
+_sessions = {}
+_sessions_lock = threading.Lock()
+
+
+def _session_for(user):
+    key = user.strip().lower()
+    with _sessions_lock:
+        s = _sessions.get(key)
+        if s is None:
+            if OWNER and key == OWNER:
+                s = Session(key, TOKEN_FILE, True)
+            else:
+                # Hashed, so a crafted identity cannot walk out of USERS_DIR.
+                name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+                s = Session(key, os.path.join(USERS_DIR, name + ".json"), False)
+            _sessions[key] = s
+        return s
+
+
+def _cur():
+    return _current.get()
+
+
 # ------------------------------------------------------------- token storage
-_state = {"tokens": None, "role": None, "account": None}
-
-
 def _load_tokens():
-    if _state["tokens"] is not None:
-        return _state["tokens"]
+    s = _cur()
+    if s.tokens is not None:
+        return s.tokens
     tok = {}
     try:
-        with open(TOKEN_FILE, encoding="utf-8") as fh:
+        with open(s.token_file, encoding="utf-8") as fh:
             tok = json.load(fh)
     except (OSError, ValueError):
         tok = {}
-    env = os.environ.get("PARRO_ACCESS_TOKEN")
+    env = os.environ.get("PARRO_ACCESS_TOKEN") if s.owner else None
     if env and not tok.get("access_token"):
         # Bootstrap token: no expiry known, assume usable until the API says 401.
         tok = {"access_token": env, "expires_at": time.time() + 3600, "refresh_token": None}
-    _state["tokens"] = tok
+    s.tokens = tok
     return tok
 
 
 def _save_tokens(tok):
-    _state["tokens"] = tok
+    s = _cur()
+    s.tokens = tok
     try:
-        os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
-        with open(TOKEN_FILE, "w", encoding="utf-8") as fh:
+        os.makedirs(os.path.dirname(s.token_file), exist_ok=True)
+        with open(s.token_file, "w", encoding="utf-8") as fh:
             json.dump(tok, fh, indent=1)
         try:
-            os.chmod(TOKEN_FILE, 0o600)
+            os.chmod(s.token_file, 0o600)
         except OSError:
             pass
     except OSError as ex:
-        log("could not persist tokens to {}: {}".format(TOKEN_FILE, ex))
+        log("could not persist tokens to {}: {}".format(s.token_file, ex))
+
+
+def _forget_tokens():
+    s = _cur()
+    s.tokens = s.role = s.account = None
+    try:
+        os.remove(s.token_file)
+    except OSError:
+        pass
 
 
 def _store_token_response(data):
@@ -124,8 +188,8 @@ def _store_token_response(data):
         "obtained_at": time.time(),
     }
     _save_tokens(tok)
-    _state["role"] = None
-    _state["account"] = None
+    _cur().role = None
+    _cur().account = None
     return tok
 
 
@@ -263,6 +327,8 @@ def _env_credentials():
     mangle the value: Dokploy, for one, strips everything from a '#' onwards,
     which silently turns a password into its first few characters.
     """
+    if not _cur().owner:
+        return None, None
     user = os.environ.get("PARRO_USERNAME")
     path = os.environ.get("PARRO_PASSWORD_FILE")
     if path:
@@ -411,6 +477,11 @@ def _access_token():
     if user and pwd:
         _guard_lockout()
         return _headless_login(user, pwd)["access_token"]
+    if not _cur().owner:
+        raise ParroError(
+            "not logged in to Parro yet. Run parro_login_url, log in with your own "
+            "ParnasSys account in the browser, then hand the address you land on "
+            "to parro_login_finish. This is needed once; the login renews itself.")
     raise ParroError(
         "not authenticated. Either set PARRO_USERNAME/PARRO_PASSWORD for automatic "
         "login, or run parro_login_url and then parro_login_finish with the code "
@@ -448,11 +519,7 @@ def api_get(path, params=None, limit=None, offset=0, want_count=False, role=True
     status, hdrs, raw = _request("GET", url, headers)
     if status == 401:
         # Token may have gone stale mid-session; drop it and retry once.
-        _state["tokens"] = None
-        try:
-            os.remove(TOKEN_FILE)
-        except OSError:
-            pass
+        _forget_tokens()
         headers["Authorization"] = "Bearer " + _access_token()
         status, hdrs, raw = _request("GET", url, headers)
     if status not in (200, 206):
@@ -464,18 +531,20 @@ def api_get(path, params=None, limit=None, offset=0, want_count=False, role=True
 
 
 def _account():
-    if _state["account"] is None:
+    s = _cur()
+    if s.account is None:
         # Deliberately without the role header - that is what we are deriving.
-        _state["account"] = api_get("/account/me", role=False)[0]
-    return _state["account"]
+        s.account = api_get("/account/me", role=False)[0]
+    return s.account
 
 
 def _role_header():
     """Build `parro-authorization-role`, e.g. GUARDIAN:1234567890."""
-    if os.environ.get("PARRO_ROLE"):
+    s = _cur()
+    if s.owner and os.environ.get("PARRO_ROLE"):
         return os.environ["PARRO_ROLE"]
-    if _state["role"]:
-        return _state["role"]
+    if s.role:
+        return s.role
     try:
         acct = _account()
     except ParroError:
@@ -486,8 +555,8 @@ def _role_header():
         for entry in ident.get(key) or []:
             rid = _self_id(entry)
             if rid:
-                _state["role"] = "{}:{}".format(kind, rid)
-                return _state["role"]
+                s.role = "{}:{}".format(kind, rid)
+                return s.role
     return None
 
 
@@ -699,15 +768,25 @@ def _shrink_image(data, content_type):
 
 # ---------------------------------------------------------------------- tools
 def t_auth_status(_args):
+    s = _cur()
     tok = _load_tokens()
-    out = {
-        "token_file": TOKEN_FILE,
+    out = {}
+    if s.user:
+        out["server_user"] = s.user
+    out.update({
+        "token_file": s.token_file,
         "has_access_token": bool(tok.get("access_token")),
         "has_refresh_token": bool(tok.get("refresh_token")),
         "credentials_in_env": all(_env_credentials()),
         "scope": SCOPE,
         "base_uri": BASE_URI,
-    }
+    })
+    if not tok.get("access_token") and not tok.get("refresh_token") \
+            and not all(_env_credentials()):
+        out["not_logged_in"] = ("Run parro_login_url, log in to Parro in the browser, "
+                                "then pass the address you land on to "
+                                "parro_login_finish.")
+        return _text(out)
     if _lockout_note():
         out["automatic_login_halted"] = _lockout_note()
         out["how_to_resume"] = ("Fix the credentials, then call parro_login. Automatic "
@@ -734,6 +813,10 @@ def t_auth_status(_args):
 
 
 def t_login(_args):
+    if not _cur().owner:
+        raise ParroError("headless login is reserved for the server owner. Use "
+                         "parro_login_url and parro_login_finish to log in with your "
+                         "own Parro account.")
     user, pwd = _env_credentials()
     if not (user and pwd):
         raise ParroError("PARRO_USERNAME and PARRO_PASSWORD are not set. Use "
@@ -760,13 +843,9 @@ def t_logout(_args):
         status, _h, _raw = _request("POST", "{}/idp/oauth2/revoke".format(LOGIN_URI), {
             "Content-Type": "application/x-www-form-urlencoded"}, body=body)
         revoked.append({kind: status})
-    _state.update({"tokens": None, "role": None, "account": None})
-    try:
-        os.remove(TOKEN_FILE)
-    except OSError:
-        pass
+    _forget_tokens()
     return _text({"logged_out": True, "revocation_responses": revoked,
-                  "token_file_removed": TOKEN_FILE})
+                  "token_file_removed": _cur().token_file})
 
 
 def t_login_url(_args):
@@ -777,11 +856,14 @@ def t_login_url(_args):
     tok["pending_state"] = state
     _save_tokens(tok)
     return (
-        "1. Open this URL in a browser and log in with your ParnasSys account:\n\n"
+        "Show the user these steps, with the link exactly as given:\n\n"
+        "1. Open this link in a browser and log in with your own Parro / "
+        "ParnasSys account:\n\n"
         "{}\n\n"
         "2. You land on {}?code=...&state=... - copy the FULL address bar URL\n"
-        "   (do it promptly: the Parro web app tries to consume the code itself,\n"
-        "   and each code works only once. If it fails, just run this tool again).\n\n"
+        "   straight away and paste it back here. Do it promptly: the Parro web\n"
+        "   app tries to use the code itself, and each code works only once.\n"
+        "   If it fails, just start again with parro_login_url.\n\n"
         "3. Pass that URL to parro_login_finish."
     ).format(_authorize_url(challenge, state), REDIRECT_URI)
 
@@ -1201,13 +1283,15 @@ TOOLS = [
      "inputSchema": _schema(raw=False)},
     {"name": "parro_login",
      "description": "Log in headlessly using the PARRO_USERNAME/PARRO_PASSWORD "
-                    "environment variables. Normally unnecessary - every tool logs in "
-                    "and refreshes on demand.",
+                    "environment variables (server owner only). Normally unnecessary - "
+                    "every tool logs in and refreshes on demand. Anyone else uses "
+                    "parro_login_url.",
      "inputSchema": _schema(raw=False)},
     {"name": "parro_login_url",
      "description": "Start the interactive browser login (OAuth2 + PKCE) and return "
-                    "the URL to open. Use this when no username/password is configured. "
-                    "Follow up with parro_login_finish.",
+                    "the URL to open. Use this when not logged in to Parro yet (each "
+                    "person logs in once with their own Parro account). Follow up with "
+                    "parro_login_finish.",
      "inputSchema": _schema(raw=False)},
     {"name": "parro_login_finish",
      "description": "Complete the interactive login by handing back the redirect URL "
@@ -1306,7 +1390,8 @@ def call_tool(name, args):
     if not fn:
         return "ERROR: unknown tool: {}".format(name)
     try:
-        return fn(args or {})
+        with _cur().lock:
+            return fn(args or {})
     except ParroError as ex:
         return "ERROR: {}".format(ex)
 
@@ -1362,7 +1447,133 @@ def handle(req):
             "error": {"code": -32601, "message": "Method not found: {}".format(method)}}
 
 
+# --------------------------------------------------------------- HTTP (serve)
+# Streamable HTTP, stateless, JSON responses only (no SSE stream: the server
+# never pushes anything). Meant to sit behind mcp-auth-proxy, which validates
+# the caller's OAuth token and names them in USER_HEADER - having first stripped
+# any copy of that header the client sent. That header is the only thing
+# telling users apart, so this must listen on loopback and nothing else may be
+# able to reach it.
+MCP_PATH = "/mcp"
+USER_HEADER = os.environ.get("PARRO_USER_HEADER", "X-Parro-User")
+MAX_BODY = 1024 * 1024
+
+
+def _allowed_users():
+    """Second fence behind the proxy's own allow-list (same list by default).
+
+    The proxy only checks its allow-list at login; tokens it issued earlier -
+    say, under a shared password - stay valid. This refuses those callers.
+    """
+    raw = os.environ.get("PARRO_ALLOWED_USERS") or os.environ.get("GOOGLE_ALLOWED_USERS") or ""
+    return {u.strip().lower() for u in raw.split(",") if u.strip()}
+
+
+def _make_handler():
+    from http.server import BaseHTTPRequestHandler
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "parro-mcp"
+        sys_version = ""
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, status, payload=None, extra=None):
+            body = b"" if payload is None else json.dumps(
+                payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            if payload is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _path(self):
+            return self.path.split("?", 1)[0]
+
+        def do_GET(self):
+            if self._path() == "/healthz":
+                return self._reply(200, {"ok": True})
+            # No server-initiated stream on offer: the spec's answer is 405.
+            self._reply(405, {"error": "use POST"}, {"Allow": "POST"})
+
+        def do_DELETE(self):
+            self._reply(405, {"error": "stateless server, no session to end"},
+                        {"Allow": "POST"})
+
+        def do_POST(self):
+            if self._path() != MCP_PATH:
+                return self._reply(404, {"error": "not found"})
+            user = (self.headers.get(USER_HEADER) or "").strip().lower()
+            if not user:
+                # Fail closed: without a name we cannot know whose Parro this is.
+                return self._reply(401, {"error": "no authenticated user"})
+            allowed = _allowed_users()
+            if allowed and user not in allowed:
+                log("refused {!r}: not on the allow-list".format(user))
+                return self._reply(403, {"error": "not allowed"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY:
+                return self._reply(413, {"error": "body too large"})
+            try:
+                msg = json.loads(self.rfile.read(length).decode("utf-8-sig"))
+            except (ValueError, UnicodeDecodeError) as ex:
+                return self._reply(400, {"jsonrpc": "2.0", "id": None, "error": {
+                    "code": -32700, "message": "parse error: {}".format(ex)}})
+
+            token = _current.set(_session_for(user))
+            try:
+                batch = isinstance(msg, list)
+                out = []
+                for req in (msg if batch else [msg]):
+                    if not isinstance(req, dict):
+                        continue
+                    try:
+                        resp = handle(req)
+                    except Exception:
+                        log(traceback.format_exc())
+                        resp = {"jsonrpc": "2.0", "id": req.get("id"), "error": {
+                            "code": -32603, "message": "internal error"}}
+                    if resp is not None:
+                        out.append(resp)
+            finally:
+                _current.reset(token)
+            if not out:
+                return self._reply(202)
+            self._reply(200, out if batch else out[0])
+
+    return Handler
+
+
+def serve(listen):
+    from http.server import ThreadingHTTPServer
+    host, _, port = listen.rpartition(":")
+    host = host.strip("[]") or "127.0.0.1"
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        log("WARNING: listening on {} - every user is told apart by the {} header, "
+            "so anything that can reach this port can act as anyone.".format(host, USER_HEADER))
+    if not OWNER:
+        log("PARRO_OWNER is not set: nobody may use the PARRO_USERNAME/PASSWORD login")
+    httpd = ThreadingHTTPServer((host, int(port)), _make_handler())
+    httpd.daemon_threads = True
+    log("serving MCP on http://{}:{}{} (users from {}), talking to {}".format(
+        host, port, MCP_PATH, USER_HEADER, BASE_URI))
+    httpd.serve_forever()
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        serve(sys.argv[2] if len(sys.argv) > 2 else
+              os.environ.get("PARRO_HTTP_LISTEN", "127.0.0.1:8000"))
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "call":
         try:
             sys.stdout.reconfigure(encoding="utf-8")

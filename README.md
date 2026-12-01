@@ -118,6 +118,12 @@ entirely. (The MCP spec's own OAuth support is a different thing: it covers a
 client authenticating *to* a remote HTTP MCP server, not a local stdio server
 authenticating to a third-party API.)
 
+## Remote, for several people
+
+`python parro_mcp.py serve 127.0.0.1:8000` speaks streamable HTTP and keeps a
+separate Parro login per caller, named by the `X-Parro-User` header that an auth
+proxy sets. See DEPLOY.md.
+
 ## Configuration
 
 | Variable | Default |
@@ -133,6 +139,10 @@ authenticating to a third-party API.)
 | `PARRO_SCOPE` | `openid offline_access` |
 | `PARRO_MAX_DOWNLOAD` | `62914560` (60 MB) |
 | `PARRO_MAX_IMAGE_PX` | `1400` |
+| `PARRO_OWNER` | — (HTTP mode: the only user who may use the variables above) |
+| `PARRO_USERS_DIR` | `<dir of PARRO_TOKEN_FILE>/users` |
+| `PARRO_ALLOWED_USERS` | falls back to `GOOGLE_ALLOWED_USERS`; empty = no extra check |
+| `PARRO_USER_HEADER` | `X-Parro-User` |
 
 Switch to the acceptance environment by overriding `PARRO_BASE_URI`,
 `PARRO_LOGIN_URI` and `PARRO_CLIENT_ID`.
