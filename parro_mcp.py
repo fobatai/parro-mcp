@@ -184,9 +184,11 @@ def _forget_tokens():
 
 
 def _store_token_response(data):
+    prev = _cur().tokens or {}
     tok = {
         "access_token": data.get("access_token"),
-        "refresh_token": data.get("refresh_token"),
+        # Not every refresh response repeats the refresh token; keep the old one.
+        "refresh_token": data.get("refresh_token") or prev.get("refresh_token"),
         "expires_at": time.time() + float(data.get("expires_in", 3600)) - 60,
         "obtained_at": time.time(),
     }
@@ -521,8 +523,13 @@ def api_get(path, params=None, limit=None, offset=0, want_count=False, role=True
 
     status, hdrs, raw = _request("GET", url, headers)
     if status == 401:
-        # Token may have gone stale mid-session; drop it and retry once.
-        _forget_tokens()
+        # The access token went stale early. Spend the refresh token on a new
+        # one and retry once - but keep the login: for anyone without stored
+        # credentials, deleting it would mean logging in all over again.
+        tok = _load_tokens()
+        tok["expires_at"] = 0
+        _save_tokens(tok)
+        _cur().role = _cur().account = None
         headers["Authorization"] = "Bearer " + _access_token()
         status, hdrs, raw = _request("GET", url, headers)
     if status not in (200, 206):
@@ -1747,7 +1754,9 @@ def keep_alive():
 # OAuth layer: the one-time link is its only credential.
 LOGIN_PAGE_URL = os.environ.get("PARRO_LOGIN_PAGE_URL", "").rstrip("/")
 ENROLL_TTL = 15 * 60
-ENROLL_TRIES = 2
+ENROLL_TRIES = 2           # wrong passwords per link
+ENROLL_REJECTS_PER_DAY = 3  # ... and per person over all links: the IdP locks
+                            # the real ParnasSys account after a few
 _enrollments = {}
 _enroll_lock = threading.Lock()
 
@@ -1785,9 +1794,11 @@ _PAGE = """<!doctype html>
 def _page_form(user, error=""):
     return _PAGE.format(body="""
 <h1>Parro koppelen aan Claude</h1>
-<p class="note">Voor <b>{user}</b>. Log in met je eigen Parro-account (het e-mailadres en
-wachtwoord van ParnasSys). Je wachtwoord wordt alleen gebruikt om nu in te loggen en
-niet bewaard.</p>
+<p class="note">Deze link hoort bij <b>{user}</b>: wat je hier invult, komt in de Claude
+van dat account terecht. Is dat niet van jou, of kreeg je de link van iemand anders,
+vul dan niets in.</p>
+<p class="note">Log in met je eigen Parro-account (het e-mailadres en wachtwoord van
+ParnasSys). Je wachtwoord wordt alleen gebruikt om nu in te loggen en niet bewaard.</p>
 {error}
 <form method="post" autocomplete="on">
  <label for="u">E-mailadres</label>
@@ -1828,10 +1839,23 @@ def _enroll_submit(token, username, password):
     ctx = _current.set(sess)
     try:
         with sess.lock:
+            tok = _load_tokens()
+            recent = [t for t in tok.get("login_rejections") or [] if t > time.time() - 86400]
+            if len(recent) >= ENROLL_REJECTS_PER_DAY:
+                with _enroll_lock:
+                    _enrollments.pop(token, None)
+                return 429, _page_message("Even wachten", (
+                    "Parro heeft het wachtwoord vandaag al {} keer afgewezen. Om te voorkomen "
+                    "dat ParnasSys je account blokkeert, probeert deze server het pas morgen "
+                    "weer. Controleer intussen je wachtwoord op talk.parro.com.").format(
+                        len(recent)))
             _clear_lockout()
             try:
                 _form_login(username, password)
             except LoginLocked:
+                tok = _load_tokens()
+                tok["login_rejections"] = recent + [time.time()]
+                _save_tokens(tok)
                 if left <= 0:
                     with _enroll_lock:
                         _enrollments.pop(token, None)
